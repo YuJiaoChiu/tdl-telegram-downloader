@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """
-TDL Telegram 下载器 - 桌面 GUI 版
-===================================
-两步走：
-  1. 下载 → 先把文件全部下到一个文件夹
-  2. 处理 → 对文件夹里的文件做转 PDF + 提取预览图
-下载和处理互不干扰，可以同时跑。
+TDL Telegram 下载器 - 桌面 GUI
+================================
+流程：选保存位置 → 粘贴链接 → 点下载 → 自动整理
+下载和整理在后台并行，互不阻塞。
 """
 
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import threading
@@ -38,7 +35,6 @@ def build_tdl_cmd(args, proxy=""):
 
 
 def run_tdl_simple(args, proxy="", timeout=60):
-    """Run tdl and return (returncode, stdout, stderr)."""
     cmd = build_tdl_cmd(args, proxy)
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -46,7 +42,7 @@ def run_tdl_simple(args, proxy="", timeout=60):
     except subprocess.TimeoutExpired:
         return -1, "", "Command timed out"
     except FileNotFoundError:
-        return -1, "", "tdl not found — please install tdl first"
+        return -1, "", "tdl not found"
 
 
 # ── GUI ─────────────────────────────────────────────────────────
@@ -54,174 +50,116 @@ class TDLApp:
     def __init__(self, root):
         self.root = root
         self.root.title("📥 TDL Telegram 下载器")
-        self.root.geometry("820x700")
-        self.root.minsize(700, 600)
+        self.root.geometry("750x650")
+        self.root.minsize(650, 550)
 
-        # State
         self.download_proc = None
-        self.process_thread = None
         self.downloading = False
-        self.processing = False
 
         self._build_ui()
 
-    # ── Build UI ────────────────────────────────────────────────
     def _build_ui(self):
-        # Top: settings
-        settings_frame = ttk.LabelFrame(self.root, text="⚙️  设置", padding=10)
-        settings_frame.pack(fill="x", padx=10, pady=(10, 5))
+        # ── 设置区 ──
+        settings = ttk.LabelFrame(self.root, text="⚙️  设置", padding=10)
+        settings.pack(fill="x", padx=10, pady=(10, 5))
 
-        # Proxy
-        row0 = ttk.Frame(settings_frame)
-        row0.pack(fill="x", pady=2)
-        ttk.Label(row0, text="代理地址:").pack(side="left")
+        # 代理
+        r0 = ttk.Frame(settings)
+        r0.pack(fill="x", pady=2)
+        ttk.Label(r0, text="代理:").pack(side="left")
         self.proxy_var = tk.StringVar(value=DEFAULT_PROXY)
-        ttk.Entry(row0, textvariable=self.proxy_var, width=40).pack(side="left", padx=(5, 15))
+        ttk.Entry(r0, textvariable=self.proxy_var, width=35).pack(side="left", padx=5)
+        self.login_label = ttk.Label(r0, text="", foreground="gray")
+        self.login_label.pack(side="left", padx=(10, 5))
+        ttk.Button(r0, text="检查登录", command=self._check_login).pack(side="left")
 
-        # Login check
-        self.login_label = ttk.Label(row0, text="登录状态: 未检查", foreground="gray")
-        self.login_label.pack(side="left", padx=(0, 5))
-        ttk.Button(row0, text="检查登录", command=self._check_login).pack(side="left")
-
-        # Save dir
-        row1 = ttk.Frame(settings_frame)
-        row1.pack(fill="x", pady=2)
-        ttk.Label(row1, text="保存位置:").pack(side="left")
-        self.save_dir_var = tk.StringVar(value=DEFAULT_SAVE_DIR)
-        ttk.Entry(row1, textvariable=self.save_dir_var, width=55).pack(side="left", padx=5)
-        ttk.Button(row1, text="浏览…", command=self._browse_save_dir).pack(side="left")
-
-        # Middle: Notebook with two tabs
-        notebook = ttk.Notebook(self.root)
-        notebook.pack(fill="both", expand=True, padx=10, pady=5)
-
-        # ── Tab 1: Download ──
-        dl_frame = ttk.Frame(notebook, padding=10)
-        notebook.add(dl_frame, text="⬇️  下载")
-
-        # Link / ID input
-        input_frame = ttk.LabelFrame(dl_frame, text="频道信息", padding=8)
-        input_frame.pack(fill="x", pady=(0, 5))
-
-        r1 = ttk.Frame(input_frame)
+        # 保存位置
+        r1 = ttk.Frame(settings)
         r1.pack(fill="x", pady=2)
-        ttk.Label(r1, text="链接:").pack(side="left")
-        self.link_var = tk.StringVar()
-        link_entry = ttk.Entry(r1, textvariable=self.link_var, width=60)
-        link_entry.pack(side="left", padx=5)
-        self.link_var.trace_add("write", self._on_link_change)
+        ttk.Label(r1, text="保存位置:").pack(side="left")
+        self.save_dir_var = tk.StringVar(value=DEFAULT_SAVE_DIR)
+        ttk.Entry(r1, textvariable=self.save_dir_var, width=50).pack(side="left", padx=5)
+        ttk.Button(r1, text="浏览…", command=self._browse_dir).pack(side="left")
+
+        # 自动整理开关
+        r1b = ttk.Frame(settings)
+        r1b.pack(fill="x", pady=2)
+        self.auto_process_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(r1b, text="下载完成后自动整理（转PDF + 提取预览图 → 保存到 Organized 子文件夹）",
+                        variable=self.auto_process_var).pack(side="left")
+
+        # ── 输入区 ──
+        input_frame = ttk.LabelFrame(self.root, text="📥  下载", padding=10)
+        input_frame.pack(fill="x", padx=10, pady=5)
 
         r2 = ttk.Frame(input_frame)
         r2.pack(fill="x", pady=2)
-        ttk.Label(r2, text="频道 ID:").pack(side="left")
+        ttk.Label(r2, text="链接:").pack(side="left")
+        self.link_var = tk.StringVar()
+        ttk.Entry(r2, textvariable=self.link_var, width=60).pack(side="left", padx=5)
+        self.link_var.trace_add("write", self._on_link_change)
+
+        r3 = ttk.Frame(input_frame)
+        r3.pack(fill="x", pady=2)
+        ttk.Label(r3, text="频道ID:").pack(side="left")
         self.chat_id_var = tk.StringVar()
-        ttk.Entry(r2, textvariable=self.chat_id_var, width=25).pack(side="left", padx=5)
-        ttk.Label(r2, text="Topic ID:").pack(side="left", padx=(15, 0))
+        ttk.Entry(r3, textvariable=self.chat_id_var, width=20).pack(side="left", padx=5)
+        ttk.Label(r3, text="Topic ID:").pack(side="left", padx=(10, 0))
         self.topic_id_var = tk.StringVar()
-        ttk.Entry(r2, textvariable=self.topic_id_var, width=15).pack(side="left", padx=5)
-        ttk.Label(r2, text="(留空=整个频道)").pack(side="left")
+        ttk.Entry(r3, textvariable=self.topic_id_var, width=12).pack(side="left", padx=5)
+        ttk.Label(r3, text="(留空=整个频道)").pack(side="left")
 
-        # Download params
-        param_frame = ttk.Frame(dl_frame)
-        param_frame.pack(fill="x", pady=5)
-        ttk.Label(param_frame, text="线程:").pack(side="left")
+        # 下载参数 + 按钮
+        r4 = ttk.Frame(input_frame)
+        r4.pack(fill="x", pady=(8, 2))
+        ttk.Label(r4, text="线程:").pack(side="left")
         self.threads_var = tk.IntVar(value=4)
-        ttk.Spinbox(param_frame, from_=1, to=16, textvariable=self.threads_var, width=4).pack(side="left", padx=(2, 10))
-        ttk.Label(param_frame, text="并发:").pack(side="left")
+        ttk.Spinbox(r4, from_=1, to=16, textvariable=self.threads_var, width=3).pack(side="left", padx=(2, 8))
+        ttk.Label(r4, text="并发:").pack(side="left")
         self.limit_var = tk.IntVar(value=2)
-        ttk.Spinbox(param_frame, from_=1, to=8, textvariable=self.limit_var, width=4).pack(side="left", padx=(2, 10))
-        self.skip_same_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(param_frame, text="跳过已有", variable=self.skip_same_var).pack(side="left", padx=5)
+        ttk.Spinbox(r4, from_=1, to=8, textvariable=self.limit_var, width=3).pack(side="left", padx=(2, 15))
 
-        # Buttons
-        btn_frame = ttk.Frame(dl_frame)
-        btn_frame.pack(fill="x", pady=5)
-        self.export_btn = ttk.Button(btn_frame, text="① 导出消息列表", command=self._export)
-        self.export_btn.pack(side="left", padx=(0, 10))
-        self.dl_btn = ttk.Button(btn_frame, text="② 开始下载", command=self._start_download)
-        self.dl_btn.pack(side="left", padx=(0, 10))
-        self.stop_dl_btn = ttk.Button(btn_frame, text="⏹ 停止下载", command=self._stop_download, state="disabled")
-        self.stop_dl_btn.pack(side="left")
+        self.go_btn = ttk.Button(r4, text="▶️  一键下载", command=self._go)
+        self.go_btn.pack(side="left", padx=(0, 10))
+        self.stop_btn = ttk.Button(r4, text="⏹ 停止", command=self._stop, state="disabled")
+        self.stop_btn.pack(side="left")
 
-        # Download progress
-        self.dl_progress = ttk.Progressbar(dl_frame, mode="determinate")
-        self.dl_progress.pack(fill="x", pady=5)
-        self.dl_status_var = tk.StringVar(value="就绪")
-        ttk.Label(dl_frame, textvariable=self.dl_status_var, foreground="gray").pack(anchor="w")
+        # ── 进度区 ──
+        self.progress = ttk.Progressbar(self.root, mode="determinate")
+        self.progress.pack(fill="x", padx=10, pady=(5, 0))
+        self.status_var = tk.StringVar(value="就绪 — 粘贴链接后点「一键下载」")
+        ttk.Label(self.root, textvariable=self.status_var, foreground="gray").pack(anchor="w", padx=12)
 
-        # Download log
-        self.dl_log = scrolledtext.ScrolledText(dl_frame, height=12, state="disabled",
-                                                  font=("Menlo", 11), wrap="word")
-        self.dl_log.pack(fill="both", expand=True, pady=(5, 0))
-
-        # ── Tab 2: Process ──
-        proc_frame = ttk.Frame(notebook, padding=10)
-        notebook.add(proc_frame, text="📂  处理 / 整理")
-
-        ttk.Label(proc_frame, text="从下载文件夹中读取文件，转 PDF + 提取预览图，输出到整理文件夹。",
-                  wraplength=700).pack(anchor="w", pady=(0, 8))
-
-        # Source dir (default = save_dir)
-        r_src = ttk.Frame(proc_frame)
-        r_src.pack(fill="x", pady=2)
-        ttk.Label(r_src, text="源文件夹:").pack(side="left")
-        self.proc_src_var = tk.StringVar(value="")
-        ttk.Entry(r_src, textvariable=self.proc_src_var, width=55).pack(side="left", padx=5)
-        ttk.Button(r_src, text="浏览…", command=self._browse_proc_src).pack(side="left")
-        ttk.Button(r_src, text="用下载目录", command=lambda: self.proc_src_var.set(self.save_dir_var.get())).pack(side="left", padx=5)
-
-        # Output dir
-        r_dst = ttk.Frame(proc_frame)
-        r_dst.pack(fill="x", pady=2)
-        ttk.Label(r_dst, text="输出文件夹:").pack(side="left")
-        self.proc_dst_var = tk.StringVar(value="")
-        ttk.Entry(r_dst, textvariable=self.proc_dst_var, width=55).pack(side="left", padx=5)
-        ttk.Button(r_dst, text="浏览…", command=self._browse_proc_dst).pack(side="left")
-
-        # Process buttons
-        p_btn = ttk.Frame(proc_frame)
-        p_btn.pack(fill="x", pady=8)
-        self.proc_btn = ttk.Button(p_btn, text="▶️  开始处理", command=self._start_processing)
-        self.proc_btn.pack(side="left", padx=(0, 10))
-        self.proc_status_var = tk.StringVar(value="就绪")
-        ttk.Label(p_btn, textvariable=self.proc_status_var, foreground="gray").pack(side="left")
-
-        # Process progress
-        self.proc_progress = ttk.Progressbar(proc_frame, mode="determinate")
-        self.proc_progress.pack(fill="x", pady=5)
-
-        # Process log
-        self.proc_log = scrolledtext.ScrolledText(proc_frame, height=14, state="disabled",
-                                                    font=("Menlo", 11), wrap="word")
-        self.proc_log.pack(fill="both", expand=True, pady=(5, 0))
+        # ── 日志区 ──
+        self.log = scrolledtext.ScrolledText(self.root, height=18, state="disabled",
+                                             font=("Menlo", 11), wrap="word")
+        self.log.pack(fill="both", expand=True, padx=10, pady=(5, 10))
 
     # ── Helpers ─────────────────────────────────────────────────
-    def _log(self, widget, msg):
-        """Append text to a scrolledtext widget (thread-safe)."""
+    def _log(self, msg):
         def _do():
-            widget.config(state="normal")
-            widget.insert("end", msg + "\n")
-            widget.see("end")
-            widget.config(state="disabled")
+            self.log.config(state="normal")
+            self.log.insert("end", msg + "\n")
+            self.log.see("end")
+            self.log.config(state="disabled")
         self.root.after(0, _do)
 
-    def _set_progress(self, bar, value):
-        self.root.after(0, lambda: bar.configure(value=value))
+    def _set_progress(self, value):
+        self.root.after(0, lambda: self.progress.configure(value=value))
 
-    def _browse_save_dir(self):
+    def _set_status(self, text):
+        self.root.after(0, lambda: self.status_var.set(text))
+
+    def _set_buttons(self, running):
+        def _do():
+            self.go_btn.config(state="disabled" if running else "normal")
+            self.stop_btn.config(state="normal" if running else "disabled")
+        self.root.after(0, _do)
+
+    def _browse_dir(self):
         d = filedialog.askdirectory(title="选择保存位置")
         if d:
             self.save_dir_var.set(d)
-
-    def _browse_proc_src(self):
-        d = filedialog.askdirectory(title="选择源文件夹")
-        if d:
-            self.proc_src_var.set(d)
-
-    def _browse_proc_dst(self):
-        d = filedialog.askdirectory(title="选择输出文件夹")
-        if d:
-            self.proc_dst_var.set(d)
 
     def _on_link_change(self, *_):
         link = self.link_var.get().strip()
@@ -237,7 +175,6 @@ class TDLApp:
             self.chat_id_var.set(m.group(1))
             self.topic_id_var.set(m.group(2))
 
-    # ── Login ───────────────────────────────────────────────────
     def _check_login(self):
         self.login_label.config(text="检查中…", foreground="orange")
         self.root.update()
@@ -245,171 +182,173 @@ class TDLApp:
         if code == 0:
             self.login_label.config(text="✅ 已登录", foreground="green")
         else:
-            self.login_label.config(text="❌ 未登录 — 请在终端运行 tdl login", foreground="red")
+            self.login_label.config(text="❌ 未登录", foreground="red")
+            messagebox.showinfo("登录提示", "请先在终端运行:\n\ntdl login -T code\n\n或\n\ntdl login -T qr")
 
-    # ── Export ──────────────────────────────────────────────────
-    def _export(self):
+    # ── 一键下载 ────────────────────────────────────────────────
+    def _go(self):
         chat_id = self.chat_id_var.get().strip()
         if not chat_id:
-            messagebox.showwarning("提示", "请输入频道 ID 或链接")
+            messagebox.showwarning("提示", "请输入频道链接或 ID")
             return
-
-        topic_id = self.topic_id_var.get().strip()
-        suffix = f"_topic_{topic_id}" if topic_id else ""
-        export_file = os.path.join(EXPORTS_DIR, f"quick_{chat_id}{suffix}.json")
-
-        args = ["chat", "export", "-c", chat_id, "-o", export_file]
-        if topic_id:
-            args += ["--topic", topic_id]
-
-        self.export_btn.config(state="disabled")
-        self._log(self.dl_log, f"📤 导出中… 频道={chat_id} Topic={topic_id or '全部'}")
-        self.dl_status_var.set("导出中…")
-
-        def _run():
-            code, stdout, stderr = run_tdl_simple(args, self.proxy_var.get(), timeout=600)
-            if code == 0:
-                # Count messages
-                try:
-                    with open(export_file) as f:
-                        data = json.load(f)
-                    msgs = data if isinstance(data, list) else data.get("messages", [])
-                    count = len(msgs)
-                except Exception:
-                    count = "?"
-                self._log(self.dl_log, f"✅ 导出成功！共 {count} 条消息 → {export_file}")
-                self.root.after(0, lambda: self.dl_status_var.set(f"导出完成: {count} 条消息"))
-                # Save for later download
-                self._export_file = export_file
-            else:
-                self._log(self.dl_log, f"❌ 导出失败: {stderr}")
-                self.root.after(0, lambda: self.dl_status_var.set("导出失败"))
-            self.root.after(0, lambda: self.export_btn.config(state="normal"))
-
-        threading.Thread(target=_run, daemon=True).start()
-
-    # ── Download ────────────────────────────────────────────────
-    def _start_download(self):
-        export_file = getattr(self, "_export_file", None)
-        if not export_file or not os.path.isfile(export_file):
-            messagebox.showwarning("提示", "请先点「导出消息列表」")
-            return
-
         save_dir = self.save_dir_var.get().strip()
         if not save_dir:
             messagebox.showwarning("提示", "请选择保存位置")
             return
+
         os.makedirs(save_dir, exist_ok=True)
 
-        args = ["dl", "-f", export_file,
-                "-d", save_dir,
-                "-t", str(self.threads_var.get()),
-                "-l", str(self.limit_var.get())]
-        if self.skip_same_var.get():
-            args.append("--skip-same")
-        args.append("--continue")
-
+        self._set_buttons(True)
         self.downloading = True
-        self.dl_btn.config(state="disabled")
-        self.stop_dl_btn.config(state="normal")
-        self.dl_status_var.set("下载中…")
-        self._set_progress(self.dl_progress, 0)
-        self._log(self.dl_log, f"⬇️ 开始下载 → {save_dir}")
+        self._set_progress(0)
 
-        def _run():
-            cmd = build_tdl_cmd(args, self.proxy_var.get())
-            self.download_proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False,
-            )
+        # Run export + download + (optional) process in background
+        threading.Thread(target=self._run_all, args=(chat_id, save_dir), daemon=True).start()
 
-            stderr_buf = bytearray()
-            all_stderr = b""
+    def _run_all(self, chat_id, save_dir):
+        proxy = self.proxy_var.get().strip()
+        topic_id = self.topic_id_var.get().strip()
 
-            def _read_stderr():
-                nonlocal all_stderr
-                try:
-                    while True:
-                        chunk = self.download_proc.stderr.read(512)
-                        if not chunk:
-                            break
-                        stderr_buf.extend(chunk)
-                        all_stderr += chunk
-                except Exception:
-                    pass
+        # ── Step 1: Export ──
+        suffix = f"_topic_{topic_id}" if topic_id else ""
+        export_file = os.path.join(EXPORTS_DIR, f"quick_{chat_id}{suffix}.json")
+        args = ["chat", "export", "-c", chat_id, "-o", export_file]
+        if topic_id:
+            args += ["--topic", topic_id]
 
-            t = threading.Thread(target=_read_stderr, daemon=True)
-            t.start()
+        self._set_status("① 导出消息列表…")
+        self._log(f"📤 导出消息列表: 频道={chat_id} Topic={topic_id or '全部'}")
 
-            start_time = time.time()
-            while self.download_proc.poll() is None:
-                time.sleep(0.5)
-                if not self.downloading:
-                    break
-
-                # Parse progress from stderr
-                if stderr_buf:
-                    try:
-                        text = bytes(stderr_buf).decode("utf-8", errors="replace")
-                    except Exception:
-                        text = ""
-                    stderr_buf.clear()
-
-                    segments = text.split("\r")
-                    for seg in segments:
-                        seg = seg.strip()
-                        if not seg:
-                            continue
-
-                        # Percentage
-                        pct = re.search(r"(\d+\.?\d*)%", seg)
-                        if pct:
-                            val = float(pct.group(1))
-                            self._set_progress(self.dl_progress, val)
-
-                        # Speed
-                        speed = re.search(
-                            r"\[([^\]]*\d+\.?\d*\s*[KMGT]?i?B)\s+in\s+[^;]+;\s*([^\]]+)\]", seg
-                        )
-                        if speed:
-                            dl_size = speed.group(1)
-                            spd = speed.group(2).strip()
-                            elapsed = int(time.time() - start_time)
-                            m, s = divmod(elapsed, 60)
-                            ts = f"{m}m{s:02d}s" if m else f"{s}s"
-                            self.root.after(0, lambda _s=f"⬇️ {dl_size} | {spd} | {ts}":
-                                            self.dl_status_var.set(_s))
-
-                        # Current file
-                        fm = re.search(r":\d+~\s+(.+?)\s+\.\.\.", seg)
-                        if fm:
-                            fn = fm.group(1).strip()
-                            self._log(self.dl_log, f"  📄 {fn}")
-
-            self.download_proc.wait()
-            t.join(timeout=3)
-
-            rc = self.download_proc.returncode
-            self.download_proc = None
+        code, _, stderr = run_tdl_simple(args, proxy, timeout=600)
+        if code != 0:
+            self._log(f"❌ 导出失败: {stderr}")
+            self._set_status("❌ 导出失败")
+            self._set_buttons(False)
             self.downloading = False
+            return
 
-            if rc == 0:
-                self._set_progress(self.dl_progress, 100)
-                self._log(self.dl_log, "✅ 下载完成！")
-                self.root.after(0, lambda: self.dl_status_var.set("✅ 下载完成"))
-            elif rc is None or rc < 0:
-                self._log(self.dl_log, "⏹ 下载已停止")
-                self.root.after(0, lambda: self.dl_status_var.set("⏹ 已停止"))
-            else:
-                err = all_stderr.decode("utf-8", errors="replace")[-500:]
-                self._log(self.dl_log, f"❌ 下载出错 (code={rc})\n{err}")
-                self.root.after(0, lambda: self.dl_status_var.set("❌ 下载出错"))
+        try:
+            with open(export_file) as f:
+                data = json.load(f)
+            msgs = data if isinstance(data, list) else data.get("messages", [])
+            total = len(msgs)
+        except Exception:
+            total = 0
+        self._log(f"✅ 导出成功: {total} 条消息")
 
-            self.root.after(0, lambda: self.dl_btn.config(state="normal"))
-            self.root.after(0, lambda: self.stop_dl_btn.config(state="disabled"))
+        if not self.downloading:
+            self._set_buttons(False)
+            return
 
-        threading.Thread(target=_run, daemon=True).start()
+        # ── Step 2: Download ──
+        dl_args = ["dl", "-f", export_file,
+                   "-d", save_dir,
+                   "-t", str(self.threads_var.get()),
+                   "-l", str(self.limit_var.get()),
+                   "--skip-same", "--continue"]
 
-    def _stop_download(self):
+        self._set_status(f"② 下载中… ({total} 个文件 → {save_dir})")
+        self._log(f"⬇️ 开始下载 {total} 个文件 → {save_dir}")
+
+        cmd = build_tdl_cmd(dl_args, proxy)
+        self.download_proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False,
+        )
+
+        stderr_buf = bytearray()
+        all_stderr = b""
+
+        def _read():
+            nonlocal all_stderr
+            try:
+                while True:
+                    chunk = self.download_proc.stderr.read(512)
+                    if not chunk:
+                        break
+                    stderr_buf.extend(chunk)
+                    all_stderr += chunk
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_read, daemon=True)
+        t.start()
+
+        start_time = time.time()
+        last_file = ""
+        while self.download_proc.poll() is None:
+            time.sleep(0.5)
+            if not self.downloading:
+                self.download_proc.terminate()
+                try:
+                    self.download_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.download_proc.kill()
+                break
+
+            if stderr_buf:
+                try:
+                    text = bytes(stderr_buf).decode("utf-8", errors="replace")
+                except Exception:
+                    text = ""
+                stderr_buf.clear()
+                for seg in text.split("\r"):
+                    seg = seg.strip()
+                    if not seg:
+                        continue
+
+                    pct = re.search(r"(\d+\.?\d*)%", seg)
+                    if pct:
+                        self._set_progress(float(pct.group(1)))
+
+                    speed = re.search(
+                        r"\[([^\]]*\d+\.?\d*\s*[KMGT]?i?B)\s+in\s+[^;]+;\s*([^\]]+)\]", seg)
+                    if speed:
+                        elapsed = int(time.time() - start_time)
+                        m, s = divmod(elapsed, 60)
+                        ts = f"{m}m{s:02d}s" if m else f"{s}s"
+                        self._set_status(f"⬇️ {speed.group(1)} | {speed.group(2).strip()} | {ts}")
+
+                    fm = re.search(r":\d+~\s+(.+?)\s+\.\.\.", seg)
+                    if fm:
+                        fn = fm.group(1).strip()
+                        if fn != last_file:
+                            last_file = fn
+                            self._log(f"  📄 {fn}")
+
+        self.download_proc.wait()
+        t.join(timeout=3)
+        rc = self.download_proc.returncode
+        self.download_proc = None
+
+        if not self.downloading:
+            self._log("⏹ 下载已停止")
+            self._set_status("⏹ 已停止")
+            self._set_buttons(False)
+            return
+
+        if rc != 0:
+            err = all_stderr.decode("utf-8", errors="replace")[-300:]
+            self._log(f"❌ 下载出错 (code={rc})\n{err}")
+            self._set_status("❌ 下载出错")
+            self._set_buttons(False)
+            self.downloading = False
+            return
+
+        self._set_progress(100)
+        self._log("✅ 下载完成！")
+
+        # ── Step 3: Auto Process ──
+        if self.auto_process_var.get():
+            self._set_status("③ 自动整理中…")
+            self._log("📂 开始自动整理…")
+            self._do_process(save_dir)
+        else:
+            self._set_status("✅ 下载完成")
+
+        self._set_buttons(False)
+        self.downloading = False
+
+    def _stop(self):
         self.downloading = False
         if self.download_proc and self.download_proc.poll() is None:
             self.download_proc.terminate()
@@ -417,116 +356,75 @@ class TDLApp:
                 self.download_proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 self.download_proc.kill()
-        self.dl_status_var.set("⏹ 已停止")
-        self._log(self.dl_log, "⏹ 用户停止下载")
+        self._set_status("⏹ 已停止")
+        self._log("⏹ 用户停止")
 
     # ── Process ─────────────────────────────────────────────────
-    def _start_processing(self):
-        src = self.proc_src_var.get().strip()
-        dst = self.proc_dst_var.get().strip()
-
-        if not src:
-            # Default to save_dir
-            src = self.save_dir_var.get().strip()
-            self.proc_src_var.set(src)
-        if not dst:
-            dst = os.path.join(src, "Organized")
-            self.proc_dst_var.set(dst)
-
-        if not os.path.isdir(src):
-            messagebox.showwarning("提示", f"源文件夹不存在: {src}")
+    def _do_process(self, save_dir):
+        try:
+            from process import process_single_file, safe_filename, natural_sort_key
+        except ImportError as e:
+            self._log(f"❌ 无法导入 process.py: {e}")
+            self._set_status("❌ 整理失败")
             return
 
-        os.makedirs(dst, exist_ok=True)
+        out_dir = os.path.join(save_dir, "Organized")
+        os.makedirs(out_dir, exist_ok=True)
 
-        if self.processing:
-            messagebox.showinfo("提示", "处理正在进行中")
+        files = []
+        for f in sorted(os.listdir(save_dir), key=natural_sort_key):
+            fp = os.path.join(save_dir, f)
+            if os.path.isfile(fp) and not f.endswith(".tmp") and not f.startswith("."):
+                files.append(fp)
+
+        if not files:
+            self._log("⚠️ 没有可整理的文件")
+            self._set_status("✅ 下载完成（无需整理）")
             return
 
-        self.processing = True
-        self.proc_btn.config(state="disabled")
-        self.proc_status_var.set("处理中…")
-        self._set_progress(self.proc_progress, 0)
-        self._log(self.proc_log, f"📂 开始处理: {src} → {dst}")
+        total = len(files)
+        ok = 0
+        fail = 0
+        self._log(f"共 {total} 个文件需要整理")
 
-        def _run():
-            try:
-                from process import process_single_file, safe_filename, natural_sort_key
-            except ImportError as e:
-                self._log(self.proc_log, f"❌ 无法导入 process.py: {e}")
-                self.root.after(0, lambda: self.proc_status_var.set("❌ 导入失败"))
-                self.root.after(0, lambda: self.proc_btn.config(state="normal"))
-                self.processing = False
-                return
+        for idx, filepath in enumerate(files):
+            filename = os.path.basename(filepath)
+            folder_name = f"T{idx + 1:03d}_{safe_filename(filename)}"
+            dest_folder = os.path.join(out_dir, folder_name)
 
-            # Gather files
-            files = []
-            for f in sorted(os.listdir(src), key=natural_sort_key):
-                fp = os.path.join(src, f)
-                if os.path.isfile(fp) and not f.endswith(".tmp") and not f.startswith("."):
-                    files.append(fp)
-
-            if not files:
-                self._log(self.proc_log, "⚠️ 没有找到可处理的文件")
-                self.root.after(0, lambda: self.proc_status_var.set("没有文件"))
-                self.root.after(0, lambda: self.proc_btn.config(state="normal"))
-                self.processing = False
-                return
-
-            total = len(files)
-            ok_count = 0
-            fail_count = 0
-            self._log(self.proc_log, f"找到 {total} 个文件")
-
-            for idx, filepath in enumerate(files):
-                filename = os.path.basename(filepath)
-                folder_name = f"T{idx + 1:03d}_{safe_filename(filename)}"
-                dest_folder = os.path.join(dst, folder_name)
-
-                # Skip if already processed
-                if os.path.isdir(dest_folder) and os.listdir(dest_folder):
-                    self._log(self.proc_log, f"  ⏭ {filename} — 已处理过，跳过")
-                    ok_count += 1
-                    pct = (idx + 1) / total * 100
-                    self._set_progress(self.proc_progress, pct)
-                    self.root.after(0, lambda _i=idx + 1: self.proc_status_var.set(f"处理中 {_i}/{total}"))
-                    continue
-
-                self._log(self.proc_log, f"  [{idx + 1}/{total}] {filename}")
-                self.root.after(0, lambda _i=idx + 1: self.proc_status_var.set(f"处理中 {_i}/{total}"))
-
-                result = process_single_file(filepath, dest_folder)
-
-                if result["status"] == "ok":
-                    ok_count += 1
-                    self._log(self.proc_log, f"    ✅ → {folder_name}  (PDF + {result['pngs']} 张预览)")
-                else:
-                    fail_count += 1
-                    self._log(self.proc_log, f"    ❌ {result.get('error', '失败')}")
-
+            # Skip already processed
+            if os.path.isdir(dest_folder) and os.listdir(dest_folder):
+                ok += 1
                 pct = (idx + 1) / total * 100
-                self._set_progress(self.proc_progress, pct)
+                self._set_progress(pct)
+                self._set_status(f"③ 整理 {idx + 1}/{total} (跳过已有)")
+                continue
 
-            self._set_progress(self.proc_progress, 100)
-            self._log(self.proc_log, f"\n🏁 处理完成！✅ {ok_count} 成功  ❌ {fail_count} 失败")
-            self.root.after(0, lambda: self.proc_status_var.set(f"✅ 完成 ({ok_count}成功 / {fail_count}失败)"))
-            self.root.after(0, lambda: self.proc_btn.config(state="normal"))
-            self.processing = False
+            self._set_status(f"③ 整理 {idx + 1}/{total}: {filename[:40]}")
+            result = process_single_file(filepath, dest_folder)
 
-        threading.Thread(target=_run, daemon=True).start()
+            if result["status"] == "ok":
+                ok += 1
+                self._log(f"  ✅ {filename} → {folder_name}")
+            else:
+                fail += 1
+                self._log(f"  ❌ {filename}: {result.get('error', '失败')}")
+
+            self._set_progress((idx + 1) / total * 100)
+
+        self._set_progress(100)
+        self._log(f"\n🏁 整理完成！✅ {ok} 成功  ❌ {fail} 失败")
+        self._log(f"📁 输出目录: {out_dir}")
+        self._set_status(f"✅ 全部完成 ({ok}成功 / {fail}失败)")
 
 
 # ── Main ────────────────────────────────────────────────────────
 def main():
     root = tk.Tk()
-
-    # macOS: use native style
     try:
-        style = ttk.Style()
-        style.theme_use("aqua")
+        ttk.Style().theme_use("aqua")
     except Exception:
         pass
-
     app = TDLApp(root)
     root.mainloop()
 
