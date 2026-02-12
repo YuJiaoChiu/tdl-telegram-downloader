@@ -1,30 +1,19 @@
 #!/bin/bash
+cd "$(dirname "$0")"
 
-# Define the virtual environment directory
 VENV_DIR="venv"
 
-# Check if the virtual environment exists
+# Create venv if needed
 if [ ! -d "$VENV_DIR" ]; then
-    echo "Creating virtual environment..."
+    echo "创建虚拟环境..."
     python3 -m venv "$VENV_DIR"
 fi
 
-# Activate the virtual environment
 source "$VENV_DIR/bin/activate"
 
-# Upgrade pip
-echo "Upgrading pip..."
-pip install --upgrade pip
+# Install deps (quiet if already installed)
+pip install -q --upgrade pip 2>/dev/null
+pip install -q -r requirements.txt 2>/dev/null
 
-# Install dependencies
-if [ -f "requirements.txt" ]; then
-    echo "Installing dependencies..."
-    pip install -r requirements.txt
-else
-    echo "requirements.txt not found!"
-    exit 1
-fi
-
-# Run the application
-echo "Starting application..."
-streamlit run app.py
+echo "启动 TDL 下载器..."
+python gui.py
