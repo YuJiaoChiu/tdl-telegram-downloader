@@ -595,6 +595,7 @@ class TDLApp:
         ok = 0
         fail = 0
         skip = 0
+        cleaned = 0
         self._log(f"   共 {total} 个文件需要整理", "dim")
         self._log(f"   输出: {out_dir}\n", "dim")
 
@@ -606,6 +607,13 @@ class TDLApp:
             # Skip already processed
             if os.path.isdir(dest_folder) and os.listdir(dest_folder):
                 ok += 1
+                # Delete original if it still exists
+                if os.path.isfile(filepath):
+                    try:
+                        os.remove(filepath)
+                        cleaned += 1
+                    except OSError:
+                        pass
                 self._set_progress((idx + 1) / total * 100)
                 self._set_status(f"③ 整理 {idx + 1}/{total} (跳过已有)")
                 continue
@@ -618,18 +626,31 @@ class TDLApp:
             if result["status"] == "ok":
                 ok += 1
                 self._log(f"   ✅ → {folder_name}  (PDF + {result['pngs']} 张预览)", "ok")
+                # Delete original — already copied/converted to organized folder
+                try:
+                    os.remove(filepath)
+                    cleaned += 1
+                except OSError:
+                    pass
             elif result["status"] == "skipped":
                 skip += 1
                 self._log(f"   ⏭ → {folder_name}  ({result.get('error', '无法转PDF，已复制原文件')})", "warn")
+                # Also delete original — file was copied to organized folder
+                try:
+                    os.remove(filepath)
+                    cleaned += 1
+                except OSError:
+                    pass
             else:
                 fail += 1
-                self._log(f"   ❌ {result.get('error', '失败')}", "err")
+                self._log(f"   ❌ {result.get('error', '失败')} — 保留原文件", "err")
 
             self._set_progress((idx + 1) / total * 100)
 
         self._set_progress(100)
         self._log(f"\n🏁 全部完成！", "ok")
         self._log(f"   ✅ 成功: {ok}  ⏭ 跳过: {skip}  ❌ 失败: {fail}", "ok")
+        self._log(f"   🗑️ 已清理 {cleaned} 个原始下载文件", "dim")
         self._log(f"   📁 输出: {out_dir}", "info")
         self._set_status(f"✅ 全部完成 (成功{ok} / 跳过{skip} / 失败{fail})")
 
