@@ -61,7 +61,9 @@ def clear_pid():
         pass
 
 
-def get_running_pid() -> int | None:
+from typing import Optional, List, Set, Tuple
+
+def get_running_pid() -> Optional[int]:
     """Get PID of running tdl process, or None."""
     try:
         with open(PID_FILE) as f:
