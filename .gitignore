@@ -4,6 +4,8 @@ __pycache__/
 .tdl_pid
 downloads/
 exports/
+processed/
 .DS_Store
 *.tmp
 .claude/
+.streamlit/

@@ -109,7 +109,7 @@ def _dir_size_bytes(path: str) -> int:
     return total
 
 
-MAX_LOCAL_BYTES = 10 * 1024 * 1024 * 1024  # 10 GB threshold
+MAX_LOCAL_BYTES = 20 * 1024 * 1024 * 1024  # 20 GB threshold
 
 
 def run_tdl_live(args: list[str], status_ph, progress_bar,
@@ -449,17 +449,36 @@ with st.sidebar:
 
     st.markdown("---")
     st.header("📂 存储设置")
-    
-    # default to a nice location
-    default_save = os.path.join(os.path.expanduser("~"), "Downloads", "TDL_Downloads")
-    save_dir = st.text_input("保存位置", value=default_save)
-    
-    st.caption(f"文件将直接保存到: `{save_dir}`")
+    st.caption("本地临时下载 → 整理后上传 NAS → 删本地文件")
+    download_dir = st.text_input("📥 本地下载目录", value=DOWNLOADS_DIR, key="download_dir")
+
+    # Auto-detect NAS
+    nas_path = ""
+    try:
+        for v in os.listdir("/Volumes"):
+            if v == "Macintosh HD":
+                continue
+            if "nas" in v.lower() or "fnos" in v.lower():
+                nas_path = f"/Volumes/{v}"
+                break
+    except OSError:
+        pass
+    if os.path.ismount(NAS_MOUNT) or (os.path.isdir(NAS_MOUNT) and os.listdir(NAS_MOUNT)):
+        nas_path = NAS_MOUNT
+
+    if nas_path:
+        default_nas_out = os.path.join(nas_path, "LTG", "tdl_processed")
+        st.success(f"✅ NAS 已挂载: `{nas_path}`")
+    else:
+        default_nas_out = os.path.join(os.path.dirname(DOWNLOADS_DIR), "processed")
+        st.warning("NAS 未挂载，整理结果将存在本地")
+
+    output_dir = st.text_input("📁 整理输出目录（NAS）", value=default_nas_out, key="output_dir")
 
     st.markdown("---")
     st.header("⚙️ 下载参数")
-    threads = st.slider("线程数", 1, 16, 4)
-    limit = st.slider("并发任务数", 1, 8, 2)
+    threads = st.slider("线程数", 1, 16, 16)
+    limit = st.slider("并发任务数", 1, 8, 8)
     use_takeout = st.checkbox("使用 Takeout（降低限速）", value=False)
     skip_same = st.checkbox("跳过同名同大小文件", value=True)
 
@@ -599,26 +618,28 @@ with tab_quick:
                 st.warning("请至少选择一种类型")
                 filtered_file = None
 
-        st.markdown("### ⑤ 开始下载")
-        
-        enable_processing = st.checkbox("📂 下载后自动整理（解压、合并PDF、提取预览图）", value=True)
-        
-        # If processing is enabled, we need to know where to put organized files
-        # We will put them in save_dir/Organized by default, or just let users download raw
-        
+        st.markdown("### ⑤ 下载 + 整理")
+        st.markdown(
+            "全速下载到本地 → 6线程并发整理（转PDF+预览图）→ 存到NAS → 删本地源文件\n\n"
+            "本地占用不超过 **20GB**，超限自动暂停下载等处理。"
+        )
+
         if filtered_file and os.path.isfile(filtered_file):
             dl_args = build_dl_args(
-                [filtered_file], save_dir, threads, limit,
+                [filtered_file], download_dir, threads, limit,
                 use_takeout, skip_same,
             )
             total_files = count_export_messages(filtered_file)
 
-            st.markdown(f"共 **{total_files}** 个文件 | 目标目录: `{save_dir}`")
+            st.markdown(
+                f"共 **{total_files}** 个文件 | "
+                f"下载 → `{download_dir}` | 整理 → `{output_dir}`"
+            )
             st.code(full_tdl_cmd(dl_args), language="bash")
 
             col_start, col_stop = st.columns([1, 1])
             with col_start:
-                start_clicked = st.button("⬇️ 开始下载", type="primary", key="quick_dl_start")
+                start_clicked = st.button("⬇️ 开始下载+整理", type="primary", key="quick_dl_start")
             with col_stop:
                 stop_clicked = st.button("⏹ 终止", key="quick_dl_stop")
 
@@ -626,15 +647,16 @@ with tab_quick:
                 killed = kill_tdl()
                 st.session_state["stop_download"] = True
                 if killed:
-                    st.warning("⏹ 已终止。")
+                    st.warning("⏹ 已终止。已处理的文件在输出目录中，可随时继续。")
                 else:
                     st.info("当前没有正在运行的下载任务。")
 
             if start_clicked:
                 try:
-                    os.makedirs(save_dir, exist_ok=True)
+                    os.makedirs(download_dir, exist_ok=True)
+                    os.makedirs(output_dir, exist_ok=True)
                 except PermissionError as e:
-                    st.error(f"❌ 没有权限创建目录: {e}\n\n请检查路径设置。")
+                    st.error(f"❌ 没有权限创建目录: {e}\n\n请检查侧边栏路径设置。")
                     st.stop()
                 st.session_state["stop_download"] = False
 
@@ -647,69 +669,107 @@ with tab_quick:
 
                 status_ph.markdown("⏳ **启动下载中...**")
 
-                # ── Processing Setup ──
-                executor = None
-                if enable_processing:
-                    from process import process_single_file, safe_filename
-                    from concurrent.futures import ThreadPoolExecutor
-                    
-                    organize_dir = os.path.join(save_dir, "Organized")
-                    os.makedirs(organize_dir, exist_ok=True)
-                    
-                    file_counter = [0]
-                    counter_lock = threading.Lock()
-                    
-                    # 4 threads for processing
-                    executor = ThreadPoolExecutor(max_workers=4)
-                    futures = []
+                # ── Multi-threaded streaming processor ──
+                from process import process_single_file, safe_filename
+                from concurrent.futures import ThreadPoolExecutor
 
-                    def _process_one(filepath):
-                        filename = os.path.basename(filepath)
-                        with counter_lock:
-                            file_counter[0] += 1
-                            idx = file_counter[0]
-                        # Create folder: T001_Filename
-                        folder_name = f"T{idx:03d}_{safe_filename(filename)}"
-                        dest_folder = os.path.join(organize_dir, folder_name)
-                        
-                        result = process_single_file(filepath, dest_folder)
-                        
-                        # Cleanup source if successful to avoid duplication?
-                        # User said "Directly save to selected location"
-                        # If we organize, we probably want to keep the organized version.
-                        # I'll keep the source file unless specific instruction to delete.
-                        # Wait, original code deleted source. I'll keep source to be safe, 
-                        # or maybe move it? Let's just organize and keep source for now to be safe.
-                        return result
+                file_counter = [0]
+                counter_lock = threading.Lock()
+                proc_results = []
+                results_lock = threading.Lock()
+                proc_ok = [0]
+                proc_fail = [0]
 
-                    def on_file_done(filepath):
-                        if executor:
-                            futures.append(executor.submit(_process_one, filepath))
+                PROC_WORKERS = 6
 
-                    returncode, stderr_text = run_tdl_live(
-                        dl_args, status_ph, progress_bar, detail_ph, 
-                        file_list_ph, stop_btn_ph,
-                        save_dir, total_files, on_file_done=on_file_done,
-                    )
-                else:
-                    returncode, stderr_text = run_tdl_live(
-                        dl_args, status_ph, progress_bar, detail_ph, 
-                        file_list_ph, stop_btn_ph,
-                        save_dir, total_files, on_file_done=None,
-                    )
+                executor = ThreadPoolExecutor(max_workers=PROC_WORKERS)
+                futures = []
 
-                # Wait for processing
-                if executor:
-                    proc_ph.markdown("⏳ **正在整理文件...**")
-                    executor.shutdown(wait=True)
-                    proc_ph.success(f"✅ 整理完成！文件位于: `{os.path.join(save_dir, 'Organized')}`")
-                
+                def _process_one(filepath):
+                    """Process one file: convert PDF + extract PNGs → output_dir, then delete source."""
+                    filename = os.path.basename(filepath)
+                    with counter_lock:
+                        file_counter[0] += 1
+                        idx = file_counter[0]
+                    folder_name = f"T{idx:03d}_{safe_filename(filename)}"
+                    dest_folder = os.path.join(output_dir, folder_name)
+
+                    result = process_single_file(filepath, dest_folder)
+                    result["folder"] = folder_name
+                    result["src_path"] = filepath
+
+                    with results_lock:
+                        proc_results.append(result)
+                        if result["status"] == "ok":
+                            proc_ok[0] += 1
+                            # Delete local source file
+                            try:
+                                os.remove(filepath)
+                            except OSError:
+                                pass
+                        else:
+                            proc_fail[0] += 1
+                    return result
+
+                def on_file_done(filepath):
+                    """Submit to thread pool — non-blocking."""
+                    futures.append(executor.submit(_process_one, filepath))
+
+                returncode, stderr_text = run_tdl_live(
+                    dl_args, status_ph, progress_bar, detail_ph,
+                    file_list_ph, stop_btn_ph,
+                    download_dir, total_files, on_file_done=on_file_done,
+                )
+
+                # Wait for remaining processing
+                pending = sum(1 for f in futures if not f.done())
+                if pending > 0:
+                    proc_ph.markdown(f"⏳ **等待 {pending} 个文件处理完成...**")
+                    for fut in futures:
+                        try:
+                            fut.result(timeout=600)
+                        except Exception:
+                            pass
+                executor.shutdown(wait=False)
+
+                with results_lock:
+                    ok_n, fail_n, total_n = proc_ok[0], proc_fail[0], len(proc_results)
+
                 if returncode == 0:
-                     status_ph.success("✅ 下载任务完成")
+                    progress_bar.progress(1.0)
+                    status_ph.markdown("### ✅ 下载+整理完成！")
                 elif returncode == -2:
-                     status_ph.warning("⏹ 用户手动停止")
+                    status_ph.markdown("### ⏹ 已终止")
+                    detail_ph.markdown("已处理的文件在输出目录中。再次点击可从断点继续。")
                 else:
-                     status_ph.error("❌ 下载出错")
+                    status_ph.markdown("### ❌ 下载出错")
+                    if stderr_text:
+                        with st.expander("错误详情"):
+                            st.text(stderr_text[-3000:])
+
+                # Final summary
+                if total_n > 0:
+                    proc_ph.markdown(
+                        f"📁 输出: `{output_dir}` | "
+                        f"✅ {ok_n} 成功 | ❌ {fail_n} 失败 | 共 {total_n} 个"
+                    )
+                    st.markdown("---")
+                    col_ok_m, col_fail_m, col_total_m = st.columns(3)
+                    col_ok_m.metric("✅ 成功", ok_n)
+                    col_fail_m.metric("❌ 失败", fail_n)
+                    col_total_m.metric("📁 总计", total_n)
+
+                    with st.expander("📋 处理详情", expanded=False):
+                        with results_lock:
+                            for r in proc_results:
+                                if r["status"] == "ok":
+                                    st.markdown(
+                                        f"✅ **{r['folder']}** — PDF: `{r['pdf']}` | 预览: {r['pngs']} 张"
+                                    )
+                                else:
+                                    st.markdown(
+                                        f"❌ **{r.get('folder','')}** — {r['file']}: {r.get('error','')}"
+                                    )
 
 # ══════════════════════════════════════════════════════════════════
 # Tab 2: URL / Command Download
@@ -721,9 +781,9 @@ with tab_download:
         if not url:
             st.error("请输入链接")
         else:
-             args = ["dl", "-u", url, "-d", save_dir]
-             st.info(f"正在下载到: {save_dir}")
-             run_tdl_live(
-                args, st.empty(), st.progress(0), st.empty(), 
-                st.empty(), st.empty(), save_dir
-             )
+            args = ["dl", "-u", url, "-d", download_dir]
+            st.info(f"正在下载到: {download_dir}")
+            run_tdl_live(
+                args, st.empty(), st.progress(0), st.empty(),
+                st.empty(), st.empty(), download_dir
+            )
