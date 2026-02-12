@@ -127,8 +127,86 @@ def images_to_pdf(image_paths: list[str], output_pdf: str) -> bool:
     return False
 
 
+OFFICE_EXTS = {".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".rtf", ".odt", ".csv"}
+
+
+def _find_libreoffice() -> str:
+    """Return path to LibreOffice soffice binary, or empty string."""
+    candidates = [
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+        shutil.which("soffice") or "",
+        shutil.which("libreoffice") or "",
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    return ""
+
+
+def _convert_via_libreoffice(input_path: str, output_pdf: str) -> bool:
+    """Convert any file to PDF using LibreOffice (headless)."""
+    soffice = _find_libreoffice()
+    if not soffice:
+        return False
+    try:
+        with tempfile.TemporaryDirectory() as tmp_out:
+            result = subprocess.run(
+                [soffice, "--headless", "--convert-to", "pdf",
+                 "--outdir", tmp_out, input_path],
+                capture_output=True, timeout=120,
+            )
+            if result.returncode != 0:
+                return False
+            # Find the generated PDF
+            for f in os.listdir(tmp_out):
+                if f.lower().endswith(".pdf"):
+                    shutil.move(os.path.join(tmp_out, f), output_pdf)
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _convert_via_textutil(input_path: str, output_pdf: str) -> bool:
+    """Convert text-based files to PDF via macOS textutil → html → then cupsfilter or weasyprint."""
+    ext = Path(input_path).suffix.lower()
+    supported = {".doc", ".docx", ".rtf", ".odt", ".txt", ".html", ".htm"}
+    if ext not in supported:
+        return False
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            html_path = os.path.join(tmp_dir, "output.html")
+            result = subprocess.run(
+                ["textutil", "-convert", "html", "-output", html_path, input_path],
+                capture_output=True, timeout=60,
+            )
+            if result.returncode != 0:
+                return False
+            # Try cupsfilter to convert html to pdf
+            result2 = subprocess.run(
+                ["cupsfilter", html_path],
+                capture_output=True, timeout=60,
+            )
+            if result2.returncode == 0 and result2.stdout:
+                with open(output_pdf, "wb") as f:
+                    f.write(result2.stdout)
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def convert_to_pdf(input_path: str, output_pdf: str) -> bool:
-    """Convert a file to PDF. Returns True if successful."""
+    """Convert a file to PDF. Returns True if successful.
+    
+    Tries multiple methods in order:
+    1. Direct copy (if already PDF)
+    2. PyMuPDF (ebooks, images)
+    3. Archive extraction (zip/rar/7z)
+    4. LibreOffice (Office docs and many other formats)
+    5. macOS textutil (doc/docx/rtf as fallback)
+    6. Generic PyMuPDF attempt
+    """
     ext = Path(input_path).suffix.lower()
 
     # Already PDF
@@ -148,7 +226,8 @@ def convert_to_pdf(input_path: str, output_pdf: str) -> bool:
             doc.close()
         except Exception:
             pass
-        return False
+        # Fallback to LibreOffice
+        return _convert_via_libreoffice(input_path, output_pdf)
 
     # Single image
     if ext in IMAGE_EXTS:
@@ -173,10 +252,17 @@ def convert_to_pdf(input_path: str, output_pdf: str) -> bool:
             if images:
                 return images_to_pdf(images, output_pdf)
 
+            # Look for Office docs inside the archive
+            office_files = find_files_recursive(tmp_dir, OFFICE_EXTS | EBOOK_EXTS | {".txt", ".pdf"})
+            if office_files:
+                # Try converting the largest one
+                office_files.sort(key=lambda x: os.path.getsize(x), reverse=True)
+                return convert_to_pdf(office_files[0], output_pdf)
+
         return False
 
-    # txt files — create a simple text PDF
-    if ext == ".txt":
+    # txt / csv files — create a simple text PDF
+    if ext in (".txt", ".csv"):
         try:
             doc = fitz.open()
             with open(input_path, "r", errors="replace") as f:
@@ -195,6 +281,34 @@ def convert_to_pdf(input_path: str, output_pdf: str) -> bool:
         except Exception:
             pass
         return False
+
+    # Office documents — try LibreOffice first, then textutil
+    if ext in OFFICE_EXTS:
+        if _convert_via_libreoffice(input_path, output_pdf):
+            return True
+        if _convert_via_textutil(input_path, output_pdf):
+            return True
+        return False
+
+    # ── Generic fallback for ANY other format ──
+    # 1) Try PyMuPDF (it can open many formats)
+    try:
+        doc = fitz.open(input_path)
+        if doc.page_count > 0:
+            doc.save(output_pdf)
+            doc.close()
+            return True
+        doc.close()
+    except Exception:
+        pass
+
+    # 2) Try LibreOffice as last resort
+    if _convert_via_libreoffice(input_path, output_pdf):
+        return True
+
+    # 3) Try textutil as very last resort
+    if _convert_via_textutil(input_path, output_pdf):
+        return True
 
     return False
 

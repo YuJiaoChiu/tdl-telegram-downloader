@@ -24,6 +24,42 @@ os.makedirs(EXPORTS_DIR, exist_ok=True)
 DEFAULT_PROXY = "socks5://127.0.0.1:7897"
 DEFAULT_SAVE_DIR = os.path.join(os.path.expanduser("~"), "Downloads", "TDL_Downloads")
 
+# Extensions to SKIP (images & videos)
+IMAGE_EXTS = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "svg", "ico", "heic"}
+VIDEO_EXTS = {"mp4", "mkv", "avi", "mov", "flv", "wmv", "webm", "m4v", "3gp"}
+SKIP_EXTS = IMAGE_EXTS | VIDEO_EXTS
+
+
+def _get_ext(filename):
+    if "." in filename:
+        return filename.rsplit(".", 1)[-1].lower()
+    return ""
+
+
+def filter_export_no_media(export_path):
+    """Remove image/video messages from export file. Returns (filtered_path, kept, removed)."""
+    with open(export_path) as f:
+        data = json.load(f)
+    msgs = data if isinstance(data, list) else data.get("messages", [])
+    kept = []
+    removed = 0
+    for m in msgs:
+        fname = m.get("file", "")
+        if not fname:
+            removed += 1
+            continue
+        ext = _get_ext(fname)
+        if ext in SKIP_EXTS:
+            removed += 1
+        else:
+            kept.append(m)
+    base = os.path.splitext(os.path.basename(export_path))[0]
+    out_path = os.path.join(EXPORTS_DIR, f"{base}_filtered.json")
+    out_data = {"id": data.get("id", 0), "messages": kept} if isinstance(data, dict) else kept
+    with open(out_path, "w") as f:
+        json.dump(out_data, f, ensure_ascii=False)
+    return out_path, len(kept), removed
+
 
 # ── TDL helpers ─────────────────────────────────────────────────
 def build_tdl_cmd(args, proxy=""):
@@ -231,17 +267,30 @@ class TDLApp:
             with open(export_file) as f:
                 data = json.load(f)
             msgs = data if isinstance(data, list) else data.get("messages", [])
-            total = len(msgs)
+            total_raw = len(msgs)
         except Exception:
-            total = 0
-        self._log(f"✅ 导出成功: {total} 条消息")
+            total_raw = 0
+        self._log(f"✅ 导出成功: {total_raw} 条消息")
+
+        # ── Step 1.5: Filter out images & videos ──
+        self._set_status("过滤图片/视频…")
+        filtered_file, kept, removed = filter_export_no_media(export_file)
+        self._log(f"🔍 过滤: 保留 {kept} 个文件，跳过 {removed} 个图片/视频/无文件消息")
+        total = kept
+
+        if total == 0:
+            self._log("⚠️ 过滤后没有可下载的文件")
+            self._set_status("⚠️ 没有文件")
+            self._set_buttons(False)
+            self.downloading = False
+            return
 
         if not self.downloading:
             self._set_buttons(False)
             return
 
         # ── Step 2: Download ──
-        dl_args = ["dl", "-f", export_file,
+        dl_args = ["dl", "-f", filtered_file,
                    "-d", save_dir,
                    "-t", str(self.threads_var.get()),
                    "-l", str(self.limit_var.get()),
