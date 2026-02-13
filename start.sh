@@ -59,8 +59,7 @@ fi
 # Start
 echo ""
 echo "🚀 启动 TDL Telegram 下载器..."
-echo "   浏览器打开: http://localhost:8501"
-echo "   按 Ctrl+C 停止"
+echo "   关闭窗口或按 Ctrl+C 停止"
 echo ""
 
-streamlit run app.py --server.port 8501
+$PYTHON gui.py

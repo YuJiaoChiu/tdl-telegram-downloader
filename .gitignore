@@ -9,3 +9,4 @@ processed/
 *.tmp
 .claude/
 .streamlit/
+.agent/

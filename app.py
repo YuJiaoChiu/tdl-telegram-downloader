@@ -670,7 +670,7 @@ with tab_quick:
                 status_ph.markdown("⏳ **启动下载中...**")
 
                 # ── Multi-threaded streaming processor ──
-                from process import process_single_file, safe_filename
+                from process import process_file, safe_filename
                 from concurrent.futures import ThreadPoolExecutor
 
                 file_counter = [0]
@@ -691,12 +691,8 @@ with tab_quick:
                     with counter_lock:
                         file_counter[0] += 1
                         idx = file_counter[0]
-                    folder_name = f"T{idx:03d}_{safe_filename(filename)}"
-                    dest_folder = os.path.join(output_dir, folder_name)
 
-                    result = process_single_file(filepath, dest_folder)
-                    result["folder"] = folder_name
-                    result["src_path"] = filepath
+                    result = process_file(filepath, output_dir, index=idx)
 
                     with results_lock:
                         proc_results.append(result)
